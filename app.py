@@ -12,6 +12,9 @@ from database import (
 from pydantic import BaseModel
 import json
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 app = FastAPI(
     title="API de Patrimônio",
