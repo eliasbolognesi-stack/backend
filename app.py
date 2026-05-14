@@ -12,6 +12,9 @@ from database import (
 from pydantic import BaseModel
 import json
 import os
+import urllib.request
+import urllib.error
+from typing import List, Optional
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -62,6 +65,91 @@ class PatrimonioUpdate(BaseModel):
 class BaixaRequest(BaseModel):
     motivo: str = "especifico" \
     ""
+
+class ChatRequest(BaseModel):
+    message: str
+    history: Optional[List[dict]] = None
+    documents: Optional[List[dict]] = None
+
+GEMINI_SYSTEM_PROMPT = """Você é um Assistente de Patrimônio inteligente.
+Responda de forma clara e objetiva em português brasileiro.
+Ajude com:
+- Informações sobre como usar o sistema
+- Dúvidas sobre categorias, depreciação e gestão de bens
+- Recomendações para organização de patrimônios
+- Explicações sobre relatórios e análises
+
+Quando houver documentos, use-os como base principal.
+Se encontrar a resposta nos documentos, cite ao final: [Fonte: nome_do_arquivo].
+Se não houver documentos suficientes, use seu conhecimento geral mas avise."""
+
+
+def get_gemini_api_key():
+    key = os.getenv('GEMINI_API_KEY')
+    if not key or not key.startswith('AIza'):
+        raise ValueError("Chave Gemini não configurada no backend. Defina GEMINI_API_KEY no arquivo .env.")
+    return key
+
+
+def build_gemini_request(message, history=None, documents=None, max_tokens=1500):
+    history = history or []
+    contents = []
+    for item in history:
+        role = item.get('role', 'user')
+        text = item.get('content') or item.get('text') or ''
+        if text:
+            contents.append({
+                'role': role,
+                'parts': [{'text': text}]
+            })
+
+    contents.append({
+        'role': 'user',
+        'parts': [{'text': message}]
+    })
+
+    system_instruction = GEMINI_SYSTEM_PROMPT
+    if documents:
+        docs_text = "\n\n".join(
+            f"=== {doc.get('name', 'documento')} ===\n{doc.get('content', '')}" for doc in documents
+        )
+        system_instruction += f"\n\nDOCUMENTOS DISPONÍVEIS:\n{docs_text}"
+
+    return {
+        'contents': contents,
+        'systemInstruction': {'parts': [{'text': system_instruction}]},
+        'generationConfig': {'maxOutputTokens': max_tokens}
+    }
+
+
+def call_gemini_api(payload):
+    api_key = get_gemini_api_key()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode('utf-8'),
+        headers={'Content-Type': 'application/json'},
+        method='POST'
+    )
+
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            result = json.loads(response.read().decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode('utf-8', errors='ignore')
+        raise RuntimeError(f"Erro Gemini API: {exc.code} {exc.reason} - {body}")
+    except Exception as exc:
+        raise RuntimeError(f"Erro ao conectar com Gemini: {str(exc)}")
+
+    if 'error' in result:
+        raise RuntimeError(result['error'].get('message', 'Resposta inválida da Gemini'))
+
+    reply = result.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text')
+    if not reply:
+        raise RuntimeError('Resposta vazia da Gemini')
+
+    return reply
+
 
 # ===== UTILITÁRIOS =====
 
@@ -381,6 +469,30 @@ def buscar_patrimonios(q: str = Query(..., min_length=2)):
         raise HTTPException(
             status_code=500,
             detail=f"Erro ao buscar patrimônios: {str(e)}"
+        )
+
+
+@app.post('/api/ia/chat')
+def ia_chat(request: ChatRequest):
+    """Endpoint para chat com o Gemini usando chave configurada no backend"""
+    try:
+        reply = call_gemini_api(build_gemini_request(
+            request.message,
+            history=request.history,
+            documents=request.documents
+        ))
+        return {
+            'status': 'sucesso',
+            'reply': reply
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=502, detail=str(e))
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Erro ao processar chat de IA: {str(e)}"
         )
 
 
